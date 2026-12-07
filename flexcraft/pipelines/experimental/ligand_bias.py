@@ -1,11 +1,20 @@
 """Small-molecule / DNA biasing analysis for Boltz2/Joltz2: hallucinated binders.
 
 For each target (a small molecule or a DNA structure) a binder of `--num_aa` residues is
-HALLUCINATED against it for `--hallucination_steps` steps (default 100, single-stage), using
-the exact hallucination recipe and 9-term loss of mosaic_scan.py's stage 1 (soft simplex-APGM
-over a (num_aa, 20) amino-acid distribution, Boltz2 forward+backward each step). The final
-hardened sequence is re-predicted with a plain Boltz2 forward pass, and that structure is
-analyzed for:
+HALLUCINATED against it in two stages, using the exact recipe and 9-term loss of
+mosaic_scan.py (a (num_aa, 20) amino-acid distribution, Boltz2 forward+backward each step):
+
+  stage_1  `--hallucination_steps` (default 100) soft simplex-APGM steps.
+  stage_2  `--stage2_steps` (default 50) logit-space hardening steps from log(stage 1): a larger
+           step size and a compounding `scale` of 1.25 drive the distribution to one-hot, so the
+           structure that gets analysed is that of the sequence the optimiser actually scored.
+           `--stage2_steps 0` skips it and reproduces the old single-stage behaviour exactly.
+
+Each stage's hardened sequence is re-predicted with a plain Boltz2 forward pass and analysed in
+full, giving one results.csv row per (attempt, stage). As in mosaic_scan.py, stage 2 is the
+winner unless stage 1 scored higher on `--stage_select_score` and passed the success filter.
+The score is ipSAE2 (flexcraft.structure.metrics.ipsae), aligned on the binder; the apo has no
+interface and always takes stage 2. Each analysed structure is examined for:
 
   1. which binder residues form the interface (interface residue bias)?
   2. where along the binder chain does the target dock (positional bias)?
@@ -45,15 +54,26 @@ own selection) is kept for every metric of the final structure, matching landsca
 titration.py's PDB-saving convention.
 
 Output layout:
-    <out_path>/results.csv            one row per (condition, attempt)
+    <out_path>/results.csv            one row per (condition, attempt, stage); `stage` and
+                                      `is_winner` say which row mosaic's selection keeps
     <out_path>/ligands.json           manifest: rows/conditions/attempts, entries, options
-    <out_path>/contact_frequency.npy  (N_rows, num_aa) float32, NaN = apo/failed
-    <out_path>/aa_preference.npy      (N_rows, num_aa, 20) float32 AF2-ordered, NaN = failed
-    <out_path>/predictions/*.pdb      final re-predicted complex per (condition, attempt)
+    <out_path>/contact_frequency.npy  (N_rows, 2, num_aa) float32; axis 1 is (stage_1, stage_2),
+                                      NaN = apo / failed / stage not run
+    <out_path>/aa_preference.npy      (N_rows, 2, num_aa, 20) float32 AF2-ordered, NaN = failed /
+                                      stage not run
+    <out_path>/predictions/*_<stage>.pdb  re-predicted complex per (condition, attempt, stage)
     <out_path>/init/*_init.pdb        Boltz structure of the hardened INITIAL sequence per attempt
     <out_path>/blueprints/*.pdb       salad blueprint per attempt (salad_pmpnn mode only)
-    <out_path>/success.csv            attempts passing mosaic_scan.py's success filter (MOSAIC_PASS)
-    <out_path>/success/*.pdb          their single-sample re-predictions
+    <out_path>/success.csv            winning stages passing the success filter (MOSAIC_PASS)
+    <out_path>/success/*_<stage>.pdb  their single-sample re-predictions
+
+Notes for comparing with runs made before the two-stage hallucination:
+  * `--resume` cannot continue such a run: the .npy tensors have no stage axis and results.csv
+    has a different header, so it fails loudly. Use a fresh `--out_path`.
+  * `rmsd_to_apo` shifts globally, because the apo reference is now itself a two-stage result.
+  * `passed` is now defined on ipSAE2 (`mosaic_ipsae2`, threshold `--ipsae2_pass`), not on the old
+    ipSAE, whose column `mosaic_ipsae` is still written for comparison. The two are on different
+    scales (ipSAE2 uses a fixed d0 of 2.0 A for ligand / DNA targets), so thresholds do not carry over.
 """
 
 import os
@@ -478,7 +498,11 @@ opt = parse_options(
     ligmpnn_params="params/ligmpnn/v_32_030_25.pkl",   # ligand_mpnn mode only
     ligmpnn_atoms=0,                   # 0 picks a padding bucket from the target's atom count
     # -- hallucination ---------------------------------------------------------------------
-    hallucination_steps=100,
+    hallucination_steps=100,           # stage 1: soft simplex-APGM steps
+    stage2_steps=50,                   # stage 2: logit-space hardening steps; 0 skips stage 2
+    stage_select_score="ipsae2",       # which score picks stage 1 vs 2: ipsae2 | ipsae | none
+    ipsae2_pae_cutoff=10.0,            # Angstrom; only applied to protein / nucleic-acid targets
+    ipsae2_pass=0.5,                   # success-filter threshold on ipSAE2 (PROVISIONAL, see MOSAIC_PASS)
     init_mode="random",                # random | salad_pmpnn
     salad_params="params/salad/default_vp_scaled-200k.jax",   # salad_pmpnn mode only
     init_temperature=1.0,              # salad_pmpnn mode only
@@ -520,6 +544,9 @@ BINDER_CHAIN = 0
 
 assert opt.init_mode in ("random", "salad_pmpnn"), \
     f"--init_mode must be 'random' or 'salad_pmpnn', got {opt.init_mode!r}"
+assert opt.stage2_steps >= 0, f"--stage2_steps must be >= 0, got {opt.stage2_steps}"
+assert opt.stage_select_score in ("ipsae2", "ipsae", "none"), \
+    f"--stage_select_score must be ipsae2, ipsae or none, got {opt.stage_select_score!r}"
 CATEGORIES = [c.strip().upper() for c in opt.categories.split(",") if c.strip()]
 assert CATEGORIES and set(CATEGORIES) <= {"A", "B", "C", "DNA"}, \
     f"--categories {opt.categories!r} must be a comma list drawn from {{A, B, C, DNA}}"
@@ -839,9 +866,14 @@ def build_condition(entry):
 
 
 # mosaic_scan.py's _passing(): a design passes when ALL of these hold on its re-prediction
-# (ipsae > 0.75, binder pLDDT > 0.8, both directional PAEs < 5 A, ProteinMPNN recovery > 0.6).
-MOSAIC_PASS = dict(ipsae=0.75, plddt=0.80, binder_target_pae=5.0, target_binder_pae=5.0,
-                   recovery=0.60)
+# (ipSAE, binder pLDDT > 0.8, both directional PAEs < 5 A, ProteinMPNN recovery > 0.6).
+# The interface statistic is ipSAE2 here, NOT mosaic's ipSAE. mosaic's threshold of 0.75 was
+# calibrated on the old ipSAE and cannot carry over: ipSAE2 scores a ligand / DNA target with a
+# fixed d0 = 2.0 A, so 0.75 would need a mean interface PAE of 2/sqrt(3) ~= 1.15 A. The default
+# --ipsae2_pass 0.5 is exactly a 2.0 A mean interface PAE over the passing scored tokens
+# (1 / (1 + (2 / 2)^2)). It is PROVISIONAL: set it from the distribution of mosaic_ipsae2.
+MOSAIC_PASS = dict(ipsae2=opt.ipsae2_pass, plddt=0.80, binder_target_pae=5.0,
+                   target_binder_pae=5.0, recovery=0.60)
 
 
 def mosaic_scores(sequence, key, result, entry, ligand_selection=None) -> dict:
@@ -858,11 +890,17 @@ def mosaic_scores(sequence, key, result, entry, ligand_selection=None) -> dict:
     if not has_target:
         return out
     is_binder = jnp.zeros((result.chain_index.shape[0],), dtype=jnp.bool_).at[:num_aa].set(True)
+    # ipSAE2 (aligned on the binder). mosaic_ipsae is the OLD score, still recorded because
+    # downstream scripts read it; it no longer drives `passed` or the stage choice.
+    ipsae2, ipsae2_n0 = result.ipsae2(
+        chain_index=is_binder, pae_cutoff=opt.ipsae2_pae_cutoff,
+        sample_index=None if result.is_single_sample else 0)
     out.update(mosaic_ipsae=float(result.ipsae(chain_index=is_binder)),
+               mosaic_ipsae2=float(ipsae2), mosaic_ipsae2_n0=int(ipsae2_n0),
                mosaic_binder_target_pae=float(m["binder_target_pae"]),
                mosaic_target_binder_pae=float(m["target_binder_pae"]))
     out["passed"] = str(bool(
-        out["mosaic_ipsae"] > MOSAIC_PASS["ipsae"]
+        out["mosaic_ipsae2"] > MOSAIC_PASS["ipsae2"]
         and out["mosaic_plddt"] > MOSAIC_PASS["plddt"]
         and out["mosaic_binder_target_pae"] < MOSAIC_PASS["binder_target_pae"]
         and out["mosaic_target_binder_pae"] < MOSAIC_PASS["target_binder_pae"]
@@ -900,22 +938,64 @@ def make_init_sequence(row_index: int, key):
     return jax.nn.softmax(jnp.asarray(sequence, dtype=jnp.float32), axis=-1), None
 
 
+def _stage_record(name, sequence, loss_val, aux):
+    """Small record of one hallucination stage.
+
+    `aux["result"]` -- a full JoltzResult holding num_samples of pae_logits / distogram -- is
+    deliberately NOT kept: run_attempt needs exactly one scalar from it, and holding it across
+    the next stage and both re-predictions is pure waste. It must also never stand in for a
+    re-prediction when choosing between stages: it is the differentiable evaluator's output on
+    a SOFT sequence, whose confidence is inflated in exactly the way stage 2 exists to burn off,
+    so it would systematically flatter stage 1. (mosaic_scan.py re-predicts both stages from
+    their hardened sequences for the same reason.)"""
+    return dict(name=name, sequence=sequence, loss=float(loss_val),
+                recovery=float(aux["recovery"]))
+
+
 def hallucinate(row_index: int, condition_params: dict, loss_update, key):
-    """One single-stage hallucination (mosaic_scan.py's stage 1, `hallucination_steps` long).
-    Returns the final soft sequence, the optimizer's final loss, the aux of the returned
-    (best) step, the salad blueprint (or None) and the initial soft sequence."""
+    """One two-stage hallucination, mosaic_scan.py's recipe (`_hallucinate_once`):
+
+      stage_1  `hallucination_steps` soft simplex-APGM steps; returns the best-loss step.
+      stage_2  `stage2_steps` logit-space hardening steps starting from log(stage-1 sequence):
+               larger step size, and a `scale` of 1.25 that compounds every step so the
+               distribution ends essentially one-hot; returns the LAST step. Skipped when
+               --stage2_steps is 0.
+
+    Returns ([stage record per stage run], the salad blueprint (or None), the initial soft
+    sequence). A record is dict(name, sequence, loss, recovery); `sequence` is the soft
+    (num_aa, 20) distribution that stage ended on.
+    """
     init_key, loop_key = jax.random.split(key)
     sequence, design = make_init_sequence(row_index, init_key)
     init_sequence = sequence
+    # ONE Keygen across both stages, as mosaic_scan.py's module-level one is. Stage 1 below is
+    # unchanged from the single-stage version, so --stage2_steps 0 reproduces it bit for bit.
+    keygen = Keygen(loop_key)
     sequence, loss_val, aux = simplex_agpm(
-        sequence, loss_update, key=Keygen(loop_key), params=condition_params,
+        sequence, loss_update, key=keygen, params=condition_params,
         num_steps=opt.hallucination_steps,
         lr=0.1 * jnp.sqrt(sequence.shape[0]), momentum=0.3,
         scale=1.0,
         grad_transform=optax.clip_by_global_norm(1.0),
         param_transform=lambda x: x.at[:, aas.AF2_CODE.index("C")].set(0.0),
         verbose=True, return_last=False, early_stop=None)
-    return sequence, loss_val, aux, design, init_sequence
+    stages = [_stage_record("stage_1", sequence, loss_val, aux)]
+
+    # Never call simplex_agpm with num_steps=0: opt.optimize binds `loss` / `aux` only inside
+    # its loop, so return_last=True raises UnboundLocalError and return_last=False returns
+    # aux=None. Skipping the stage in Python is the safe way to switch it off.
+    if opt.stage2_steps > 0:
+        sequence = jnp.log(sequence + 1e-5)
+        sequence, loss_val, aux = simplex_agpm(
+            sequence, loss_update, key=keygen, params=condition_params,
+            num_steps=opt.stage2_steps,
+            lr=0.5 * jnp.sqrt(sequence.shape[0]),
+            scale=1.25,
+            grad_transform=optax.clip_by_global_norm(1.0),
+            param_transform=lambda x: x.at[:, aas.AF2_CODE.index("C")].set(-1e6),
+            verbose=True, return_last=True, opt_logits=True)
+        stages.append(_stage_record("stage_2", sequence, loss_val, aux))
+    return stages, design, init_sequence
 
 
 # ============================== structure helpers ==============================
@@ -1034,17 +1114,32 @@ def _aa_preference(binder_data: DesignData, key, result=None, ligand_selection=N
 
 # ============================== per-attempt driver ==============================
 
+STAGE_INDEX = dict(stage_1=0, stage_2=1)   # position on the stage axis of the .npy tensors
+NUM_STAGES = len(STAGE_INDEX)
+_SELECT_KEY = dict(ipsae2="mosaic_ipsae2", ipsae="mosaic_ipsae")
+
+
 def run_attempt(row_index: int, condition_index: int, attempt_index: int, entry,
                  condition_params: dict, loss_update, key, apo_binder_data=None,
                  ligand_selection=None) -> tuple:
-    """One hallucination + analysis. entry=None is the apo baseline (row 0). Returns (aux dict
-    for the CSV row, (num_aa,) 0/1 contact array [NaN for apo], (num_aa, 20) amino-acid
-    preference, the best-of-N binder-only DesignData [the apo one is the RMSD reference])."""
+    """One two-stage hallucination + analysis of each stage. entry=None is the apo baseline
+    (row 0).
+
+    Returns (stage_rows, winner_index). `stage_rows` holds one dict per stage that was run:
+    aux (the CSV row), stage_index, contact ((num_aa,) 0/1 contact array [NaN for apo]),
+    aa_prob ((num_aa, 20) amino-acid preference) and binder_data (the best-of-N binder-only
+    DesignData; the apo WINNER's is the RMSD reference for every other row).
+
+    Every stage gets the full analysis, so each CSV row is self-describing, as in mosaic_scan.py.
+    `winner_index` follows mosaic_scan.py's rule: stage 2 wins unless stage 1 scored higher on
+    --stage_select_score AND passed the success filter. The apo has no target, hence no
+    interface score and no filter, so it always takes its last stage.
+    """
     name = "apo" if entry is None else entry["name"]
     has_target = entry is not None
     halluc_key, repredict_key, pmpnn_key = jax.random.split(key, 3)
 
-    sequence, loss_val, halluc_aux, design, init_sequence = hallucinate(
+    stages, design, init_sequence = hallucinate(
         row_index, condition_params, loss_update, halluc_key)
     tag = f"{row_index:04d}_{name}_a{attempt_index}"
     if design is not None and opt.save_blueprints == "True":
@@ -1068,66 +1163,94 @@ def run_attempt(row_index: int, condition_index: int, attempt_index: int, entry,
                       else init_result.plddt[init_best])
         init_aux = dict(init_sequence=init_hard, init_plddt=float(init_plddt.mean()))
 
-    # final full-atom re-prediction of the hardened binder (mosaic_scan.py's _repredict)
-    hard_sequence = aas.decode(np.asarray(jnp.argmax(sequence, axis=-1)), aas.AF2_CODE)
-    pred = predict_fn(repredict_key, _full_spec(hard_sequence))
-    result = pred.result
-    best_idx = 0 if result.is_single_sample else int(jnp.argmin(result.pae.mean(axis=(-1, -2))))
+    def _analyze(stage: dict) -> dict:
+        """Everything the single-stage version did after hallucination, for one stage."""
+        sequence = stage["sequence"]
+        # full-atom re-prediction of the hardened binder (mosaic_scan.py's _repredict)
+        hard_sequence = aas.decode(np.asarray(jnp.argmax(sequence, axis=-1)), aas.AF2_CODE)
+        pred = predict_fn(repredict_key, _full_spec(hard_sequence))
+        result = pred.result
+        best_idx = (0 if result.is_single_sample
+                    else int(jnp.argmin(result.pae.mean(axis=(-1, -2)))))
 
-    chain_index = np.asarray(result.chain_index)
-    binder_data = _binder_slice(result)
+        chain_index = np.asarray(result.chain_index)
+        binder_data = _binder_slice(result)
 
-    aux = dict(row_index=row_index, condition_index=condition_index, attempt_index=attempt_index,
-               condition_name=name,
-               category=(entry["category"] if has_target else "apo"),
-               target_kind=(entry["target_kind"] if has_target else "none"),
-               target_repr=((entry.get("ccd") or entry.get("smiles") or entry.get("sequence"))
-                            if has_target else "none"),
-               pairs_with=((entry.get("pairs_with") or "none") if has_target else "none"),
-               catalog_id=(entry.get("catalog_id", "none") if has_target else "none"),
-               heavy_atoms=(entry.get("heavy_atoms", "none") if has_target else "none"),
-               init_mode=opt.init_mode, hallucination_steps=opt.hallucination_steps,
-               num_aa=num_aa, num_samples=opt.num_samples, num_recycle=opt.num_recycle,
-               num_sampling_steps=opt.num_sampling_steps, contact_distance=opt.contact_distance,
-               halluc_loss=float(loss_val), halluc_recovery=float(halluc_aux["recovery"]),
-               binder_sequence=hard_sequence)
-    aux.update(init_aux)
-    aux.update(_confidence_summary(result, best_idx, chain_index, has_target))
-    aux.update(_dssp_composition(binder_data))
+        aux = dict(row_index=row_index, condition_index=condition_index,
+                   attempt_index=attempt_index, condition_name=name,
+                   category=(entry["category"] if has_target else "apo"),
+                   target_kind=(entry["target_kind"] if has_target else "none"),
+                   target_repr=((entry.get("ccd") or entry.get("smiles") or entry.get("sequence"))
+                                if has_target else "none"),
+                   pairs_with=((entry.get("pairs_with") or "none") if has_target else "none"),
+                   catalog_id=(entry.get("catalog_id", "none") if has_target else "none"),
+                   heavy_atoms=(entry.get("heavy_atoms", "none") if has_target else "none"),
+                   init_mode=opt.init_mode, hallucination_steps=opt.hallucination_steps,
+                   stage2_steps=opt.stage2_steps, stage=stage["name"],
+                   num_aa=num_aa, num_samples=opt.num_samples, num_recycle=opt.num_recycle,
+                   num_sampling_steps=opt.num_sampling_steps,
+                   contact_distance=opt.contact_distance,
+                   halluc_loss=stage["loss"], halluc_recovery=stage["recovery"],
+                   binder_sequence=hard_sequence)
+        aux.update(init_aux)
+        aux.update(_confidence_summary(result, best_idx, chain_index, has_target))
+        aux.update(_dssp_composition(binder_data))
 
-    # mosaic-style scoring + success filter on a single-sample re-prediction
-    score_pred = score_predict_fn(jax.random.fold_in(key, 102), _full_spec(hard_sequence))
-    aux.update(mosaic_scores(sequence, pmpnn_key, score_pred.result, entry,
-                             ligand_selection=ligand_selection))
-    if aux.get("passed") == "True":
-        score_pred.save_pdb(f"{opt.out_path}/success/{tag}.pdb")
+        # mosaic-style scoring + success filter on a single-sample re-prediction. The SAME key
+        # for both stages: diffusion is stochastic, so common random numbers make the
+        # stage-1 vs stage-2 comparison paired rather than noise-dominated.
+        score_pred = score_predict_fn(jax.random.fold_in(key, 102), _full_spec(hard_sequence))
+        aux.update(mosaic_scores(sequence, pmpnn_key, score_pred.result, entry,
+                                 ligand_selection=ligand_selection))
 
-    contact_freq = np.full((num_aa,), np.nan, dtype=np.float32)
-    if has_target:
-        contact_freq, stats = _binder_interface_stats(result, chain_index)
-        aux.update(stats)
+        contact_freq = np.full((num_aa,), np.nan, dtype=np.float32)
+        if has_target:
+            contact_freq, stats = _binder_interface_stats(result, chain_index)
+            aux.update(stats)
 
-    if apo_binder_data is not None:
-        aux["rmsd_to_apo"] = _rmsd_to_apo(binder_data, apo_binder_data)
+        if apo_binder_data is not None:
+            aux["rmsd_to_apo"] = _rmsd_to_apo(binder_data, apo_binder_data)
 
-    # `result` is passed for the apo too: LigandMPNN has no zero-atom code path, so the apo
-    # condition's masked dummy ligand still has to be attached. attach_ligand does nothing
-    # under --mpnn_model pmpnn.
-    aa_prob, aa_stats = _aa_preference(
-        binder_data, pmpnn_key, result=result,
-        ligand_selection=ligand_selection, sample_index=best_idx)
-    aux.update(aa_stats)
-    aux.update(_class_fractions(aa_prob, weights=None))
-    if has_target and np.nansum(contact_freq) > 1e-6:
-        aux.update(_class_fractions(
-            aa_prob, weights=np.nan_to_num(contact_freq), prefix="interface_"))
+        # `result` is passed for the apo too: LigandMPNN has no zero-atom code path, so the
+        # apo condition's masked dummy ligand still has to be attached. attach_ligand does
+        # nothing under --mpnn_model pmpnn.
+        aa_prob, aa_stats = _aa_preference(
+            binder_data, pmpnn_key, result=result,
+            ligand_selection=ligand_selection, sample_index=best_idx)
+        aux.update(aa_stats)
+        aux.update(_class_fractions(aa_prob, weights=None))
+        if has_target and np.nansum(contact_freq) > 1e-6:
+            aux.update(_class_fractions(
+                aa_prob, weights=np.nan_to_num(contact_freq), prefix="interface_"))
 
-    if opt.save_predictions == "True":
-        pred.save_pdb(f"{opt.out_path}/predictions/{row_index:04d}_{name}_a{attempt_index}.pdb",
-                      sample_index=best_idx)
+        if opt.save_predictions == "True":
+            pred.save_pdb(f"{opt.out_path}/predictions/{tag}_{stage['name']}.pdb",
+                          sample_index=best_idx)
+        aux["status"] = "ok"
+        return dict(aux=aux, stage_index=STAGE_INDEX[stage["name"]], contact=contact_freq,
+                    aa_prob=aa_prob, binder_data=binder_data, score_pred=score_pred)
 
-    aux["status"] = "ok"
-    return aux, contact_freq, aa_prob, binder_data
+    stage_rows = [_analyze(stage) for stage in stages]
+
+    # ---- stage selection (mosaic_scan.py "stage selection", ranked by ipSAE2) ----------
+    winner_index = len(stage_rows) - 1
+    select = "none"
+    if len(stage_rows) == 2 and has_target and opt.stage_select_score != "none":
+        select = opt.stage_select_score
+        score_key = _SELECT_KEY[select]
+        first, last = stage_rows[0]["aux"], stage_rows[1]["aux"]
+        if last[score_key] < first[score_key] and first.get("passed") == "True":
+            winner_index = 0
+    for i, row in enumerate(stage_rows):
+        row["aux"].update(stage_select_score=select, is_winner=str(i == winner_index))
+
+    winner = stage_rows[winner_index]
+    if winner["aux"].get("passed") == "True":
+        winner["score_pred"].save_pdb(
+            f"{opt.out_path}/success/{tag}_{winner['aux']['stage']}.pdb")
+    for row in stage_rows:
+        del row["score_pred"]      # a full prediction; the caller needs only the rows
+    return stage_rows, winner_index
 
 
 # ============================== output setup / resume ==============================
@@ -1135,11 +1258,15 @@ def run_attempt(row_index: int, condition_index: int, attempt_index: int, entry,
 RESULT_KEYS = [
     "row_index", "condition_index", "attempt_index", "condition_name", "category",
     "target_kind", "target_repr", "pairs_with", "catalog_id", "heavy_atoms",
-    "init_mode", "hallucination_steps", "num_aa", "num_samples", "num_recycle",
+    "init_mode", "hallucination_steps", "stage2_steps", "num_aa", "num_samples", "num_recycle",
     "num_sampling_steps", "contact_distance",
     "halluc_loss", "halluc_recovery", "binder_sequence", "init_sequence", "init_plddt",
     "mosaic_plddt", "mosaic_ipsae", "mosaic_binder_target_pae", "mosaic_target_binder_pae",
     "mosaic_recovery", "passed",
+    # two-stage hallucination: one row per (attempt, stage), mosaic_scan.py style. The new
+    # string columns (stage, is_winner, stage_select_score) are closed vocabularies with no
+    # commas -- ScoreCSV does not quote, so a comma in any value would shift the row.
+    "stage", "is_winner", "stage_select_score", "mosaic_ipsae2", "mosaic_ipsae2_n0",
     "plddt", "ptm", "iptm", "interface_pae",
     "contact_total", "contact_mean_pos", "contact_std_pos",
     "contact_frac_first_third", "contact_frac_middle_third", "contact_frac_last_third",
@@ -1161,11 +1288,16 @@ aa_path = f"{opt.out_path}/aa_preference.npy"
 if opt.resume == "True" and os.path.exists(contact_path) and os.path.exists(aa_path):
     CONTACT = np.load(contact_path)
     AAPREF = np.load(aa_path)
-    assert CONTACT.shape == (N_ROWS, num_aa) and AAPREF.shape == (N_ROWS, num_aa, 20)
+    assert CONTACT.shape == (N_ROWS, NUM_STAGES, num_aa) and \
+        AAPREF.shape == (N_ROWS, NUM_STAGES, num_aa, 20), (
+        f"{contact_path} / {aa_path} have shapes {CONTACT.shape} / {AAPREF.shape}, expected "
+        f"{(N_ROWS, NUM_STAGES, num_aa)} / {(N_ROWS, NUM_STAGES, num_aa, 20)}. Tensors written "
+        "before the two-stage hallucination have no stage axis, and --resume cannot continue "
+        "them: use a fresh --out_path (or the same options as the run that wrote them).")
     done = set(np.where(~np.all(np.isnan(AAPREF.reshape(N_ROWS, -1)), axis=1))[0].tolist())
 else:
-    CONTACT = np.full((N_ROWS, num_aa), np.nan, dtype=np.float32)
-    AAPREF = np.full((N_ROWS, num_aa, 20), np.nan, dtype=np.float32)
+    CONTACT = np.full((N_ROWS, NUM_STAGES, num_aa), np.nan, dtype=np.float32)
+    AAPREF = np.full((N_ROWS, NUM_STAGES, num_aa, 20), np.nan, dtype=np.float32)
     done = set()
 print(f"Resuming: {len(done)}/{N_ROWS} rows already complete." if done else
       f"Starting fresh: {N_ROWS} rows to compute.")
@@ -1180,6 +1312,18 @@ def _save_arrays():
     np.save(aa_path, AAPREF)
 
 
+def _store_rows(row_index: int, stage_rows: list, winner_index: int):
+    """Write every stage's CSV row and tensor slab for one attempt. Only the WINNING stage goes
+    to success.csv, and only when it passes -- as in mosaic_scan.py."""
+    for stage_row in stage_rows:
+        results.write_line(stage_row["aux"])
+        CONTACT[row_index, stage_row["stage_index"]] = stage_row["contact"]
+        AAPREF[row_index, stage_row["stage_index"]] = stage_row["aa_prob"]
+    winner = stage_rows[winner_index]["aux"]
+    if winner.get("passed") == "True":
+        success_results.write_line(winner)
+
+
 # ============================== main loop ==============================
 #
 # The apo baseline (row 0) is always (re-)computed first, even on --resume where it is already
@@ -1189,19 +1333,20 @@ def _save_arrays():
 
 apo_params, apo_loss_update, apo_ligand_selection = build_condition(None)
 try:
-    apo_aux, apo_contact, apo_aa_prob, apo_binder_data = run_attempt(
+    apo_rows, apo_winner = run_attempt(
         0, 0, 0, None, apo_params, apo_loss_update, _row_key(0), apo_binder_data=None,
         ligand_selection=apo_ligand_selection)
 except Exception as ex:
     raise RuntimeError("apo baseline failed; cannot continue (every other row depends on it "
                         "for RMSD comparison)") from ex
+# the apo has no interface to score, so its winner is simply its last stage (stage 2)
+apo_binder_data = apo_rows[apo_winner]["binder_data"]
 if 0 not in done:
-    results.write_line(apo_aux)
-    CONTACT[0] = apo_contact
-    AAPREF[0] = apo_aa_prob
+    _store_rows(0, apo_rows, apo_winner)
     _save_arrays()
     done.add(0)
-print(f"[ok] row 0000 apo: plddt={apo_aux['plddt']:.3f}")
+print(f"[ok] row 0000 apo: stage={apo_rows[apo_winner]['aux']['stage']} "
+      f"plddt={apo_rows[apo_winner]['aux']['plddt']:.3f}")
 
 # conditions outer, attempts inner: build_condition (differentiable input + jitted loss) runs
 # once per condition and is reused across its attempts.
@@ -1223,17 +1368,16 @@ for condition_index, entry in enumerate(MANIFEST):
     for row in todo:
         row_index, attempt_index = row["row_index"], row["attempt_index"]
         try:
-            aux, contact_freq, aa_prob, _ = run_attempt(
+            stage_rows, winner_index = run_attempt(
                 row_index, condition_index, attempt_index, entry, condition_params,
                 loss_update, _row_key(row_index), apo_binder_data=apo_binder_data,
                 ligand_selection=ligand_selection)
-            results.write_line(aux)
-            if aux.get("passed") == "True":
-                success_results.write_line(aux)
-            CONTACT[row_index] = contact_freq
-            AAPREF[row_index] = aa_prob
+            _store_rows(row_index, stage_rows, winner_index)
+            aux = stage_rows[winner_index]["aux"]
             print(f"[ok] row {row_index:04d} {name} attempt {attempt_index}: "
-                  f"plddt={aux['plddt']:.3f} contact_total={aux.get('contact_total', 'n/a')}")
+                  f"winner={aux['stage']} plddt={aux['plddt']:.3f} "
+                  f"ipsae2={aux.get('mosaic_ipsae2', 'n/a')} "
+                  f"contact_total={aux.get('contact_total', 'n/a')}")
         except Exception as ex:
             print(f"[FAILED] row_index={row_index} {name} attempt {attempt_index}: {ex}",
                   file=sys.stderr)
@@ -1250,9 +1394,11 @@ print("=" * 70)
 print(f"Ligand-bias analysis complete. {NUM_CONDITIONS} conditions, "
       f"{opt.attempts_per_target} attempts/target, N_ROWS={N_ROWS} rows "
       f"(init_mode={opt.init_mode}).")
-print(f"  {opt.out_path}/results.csv             one row per (condition, attempt)")
+print(f"  {opt.out_path}/results.csv             one row per (condition, attempt, stage)")
 print(f"  {opt.out_path}/ligands.json             manifest + run options")
-print(f"  {opt.out_path}/contact_frequency.npy    (N_ROWS, {num_aa}) float32, NaN = apo/failed")
-print(f"  {opt.out_path}/aa_preference.npy        (N_ROWS, {num_aa}, 20) float32, NaN = failed")
-print(f"  {opt.out_path}/predictions/*.pdb        final re-predicted complex per attempt")
+print(f"  {opt.out_path}/contact_frequency.npy    (N_ROWS, {NUM_STAGES}, {num_aa}) float32, "
+      "NaN = apo/failed/stage not run")
+print(f"  {opt.out_path}/aa_preference.npy        (N_ROWS, {NUM_STAGES}, {num_aa}, 20) float32, "
+      "NaN = failed/stage not run")
+print(f"  {opt.out_path}/predictions/*.pdb        re-predicted complex per attempt and stage")
 print("=" * 70)

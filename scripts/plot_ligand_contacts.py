@@ -32,7 +32,7 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 
 from plot_ligand_bias import (  # same directory
-    _load_results_csv, _condition_order, _short_label,
+    _load_results_csv, _condition_order, _short_label, winner_rows, attempt_stem,
     CATEGORY_COLOR, CATEGORY_LABEL, CATEGORY_ORDER, INK)
 from analyze_ligand_burial import measure
 from mosaic_filter_ligand_bias import approx as approx_screen
@@ -71,11 +71,13 @@ def main():
     with open(f"{args.run_path}/results.csv") as f:
         n_cols = len(f.readline().rstrip("\n").split(","))
     df = _load_results_csv(f"{args.run_path}/results.csv", n_cols=n_cols)
-    df = df[(df["status"] == "ok") & (df["category"] != "apo")].reset_index(drop=True)
+    df = winner_rows(
+        df[(df["status"] == "ok") & (df["category"] != "apo")]).reset_index(drop=True)
 
     df["contacts"] = [
-        measure(f"{args.run_path}/predictions/{int(r.row_index):04d}_{r.condition_name}_a"
-                f"{int(r.attempt_index)}.pdb", args.contact_cutoff, 6.0)["contact_residues"]
+        measure(f"{args.run_path}/predictions/"
+                f"{attempt_stem(r.row_index, r.condition_name, r.attempt_index, getattr(r, 'stage', None))}.pdb",
+                args.contact_cutoff, 6.0)["contact_residues"]
         for r in df.itertuples()]
     df["passes"], filter_label = pass_flags(args.run_path, df, args.filter)
 

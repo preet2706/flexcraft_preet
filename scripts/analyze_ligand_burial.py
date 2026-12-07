@@ -43,7 +43,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from plot_ligand_bias import (  # same directory
-    _load_results_csv, _condition_order, _short_label,
+    _load_results_csv, _condition_order, _short_label, winner_rows, attempt_stem,
     CATEGORY_COLOR, CATEGORY_LABEL, CATEGORY_ORDER, GREY, INK)
 
 RADII = dict(ATOMIC_RADII, FE=1.94)       # heme iron is missing from Biopython's table
@@ -90,10 +90,10 @@ def analyze_run(run_path, args):
     with open(f"{run_path}/results.csv") as f:
         n_cols = len(f.readline().rstrip("\n").split(","))
     df = _load_results_csv(f"{run_path}/results.csv", n_cols=n_cols)
-    df = df[(df["status"] == "ok") & (df["category"] != "apo")].copy()
+    df = winner_rows(df[(df["status"] == "ok") & (df["category"] != "apo")].copy())
     rows = []
     for _, r in df.iterrows():
-        stem = f"{int(r['row_index']):04d}_{r['condition_name']}_a{int(r['attempt_index'])}"
+        stem = attempt_stem(r["row_index"], r["condition_name"], r["attempt_index"], r.get("stage"))
         m = measure(f"{run_path}/predictions/{stem}.pdb", args.contact_cutoff, args.shell_cutoff)
         m.update(row_index=int(r["row_index"]), condition_index=int(r["condition_index"]),
                  attempt_index=int(r["attempt_index"]), condition_name=r["condition_name"],

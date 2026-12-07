@@ -58,7 +58,7 @@ from rdkit.Chem.Draw import rdMolDraw2D
 RDLogger.DisableLog("rdApp.*")
 
 from plot_ligand_bias import (  # same directory
-    _load_results_csv, _condition_order, _short_label,
+    _load_results_csv, _condition_order, _short_label, winner_rows, attempt_stem,
     CATEGORY_COLOR, CATEGORY_LABEL, BLUE, ORANGE, GREY, INK)
 from analyze_ligand_burial import RADII, classify, CLASS_COLOR, CLASS_LABEL
 
@@ -148,9 +148,11 @@ def measure_run(run_path: str, df: pd.DataFrame, cutoff: float, surface_max: flo
     todo = df[df["category"] != "apo"]
     for n, (_, r) in enumerate(todo.iterrows(), start=1):
         row = int(r["row_index"])
-        stem = f"{row:04d}_{r['condition_name']}_a{int(r['attempt_index'])}"
+        # the blueprint is per attempt; the prediction is per (attempt, stage) in two-stage runs
+        stem = attempt_stem(row, r["condition_name"], r["attempt_index"])
+        pred_stem = attempt_stem(row, r["condition_name"], r["attempt_index"], r.get("stage"))
         blueprint_path = f"{run_path}/blueprints/{stem}.pdb"
-        m = measure_complex(f"{run_path}/predictions/{stem}.pdb",
+        m = measure_complex(f"{run_path}/predictions/{pred_stem}.pdb",
                             blueprint_path if os.path.exists(blueprint_path) else None)
         if n % 25 == 0 or n == len(todo):
             print(f"  measured {n}/{len(todo)} predictions")
@@ -170,7 +172,8 @@ def measure_run(run_path: str, df: pd.DataFrame, cutoff: float, surface_max: flo
         atom_rows.append(a)
         buried = float(1.0 - a["sasa_complex"].sum() / a["sasa_alone"].sum())
         per_attempt.append(dict(
-            row_index=row, n_interface=int(interface.sum()), target_atoms=len(a),
+            row_index=row, measured_stage=str(r.get("stage", "none")),
+            n_interface=int(interface.sum()), target_atoms=len(a),
             buried_fraction=buried, atoms_in_contact=float((a["min_dist"] <= cutoff).mean()),
             burial_class=classify(buried, surface_max, pocket_min),
             binder_plddt_pdb=float(m["binder_plddt"].mean()),
@@ -913,7 +916,7 @@ def main():
     df = _load_results_csv(f"{args.run_path}/results.csv", n_cols=n_cols)
     bad = df[df["status"] != "ok"]
     print(f"{len(df)} rows, {len(bad)} not ok" + (f" (dropped): {sorted(bad.row_index)}" if len(bad) else ""))
-    df = df[df["status"] == "ok"].copy()
+    df = winner_rows(df[df["status"] == "ok"].copy())
 
     cache = [f"{out}/{n}.csv" for n in ("per_attempt", "interface_aa", "ligand_atoms")]
     cached = None
@@ -924,6 +927,16 @@ def main():
         if "ligand_plddt" not in cached[0].columns:
             print("cached measurements predate the pLDDT columns -> recomputing")
             cached = None
+        elif "is_winner" in df.columns:
+            # a two-stage run: the PDB behind a row may come from either stage, under the same
+            # row_index, so the cache is only valid for the stage it was measured on
+            want = (df[df["category"] != "apo"].drop_duplicates("row_index")
+                    .set_index("row_index")["stage"])
+            have = (cached[0].set_index("row_index")["measured_stage"]
+                    if "measured_stage" in cached[0].columns else None)
+            if have is None or not (have.reindex(want.index) == want).all():
+                print("cached measurements are from a different stage selection -> recomputing")
+                cached = None
     if cached is not None:
         print("using cached measurements (--recompute to redo)")
         per_attempt, interface_aa, ligand_atoms = cached

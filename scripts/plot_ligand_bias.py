@@ -3,6 +3,10 @@
 Reads <run_path>/{results.csv, ligands.json, contact_frequency.npy, aa_preference.npy}
 and writes, into <run_path> by default:
 
+Runs made with the two-stage hallucination have one results.csv row per (attempt, stage) and a
+stage axis on the two .npy tensors; every figure here uses the WINNING stage of each attempt
+(`winner_rows`, `collapse_stage_axis` below). Older single-stage runs load unchanged.
+
     ligand_bias_summary.csv        one row per condition: attempt-averaged stats
     ligand_bias_engagement.png     6-panel per-ligand summary (contact, confidence,
                                     fold vs. apo, sequence uncertainty)
@@ -84,11 +88,52 @@ def _load_results_csv(path: str, n_cols: int) -> pd.DataFrame:
     text_cols = {
         "condition_name", "category", "target_kind", "target_repr", "pairs_with", "catalog_id",
         "init_mode", "binder_sequence", "init_sequence", "passed", "contact_topk_residues", "dssp_hard",
-        "aa_consensus_sequence", "status", "error"}
+        "aa_consensus_sequence", "status", "error", "stage", "is_winner", "stage_select_score"}
     for c in df.columns:
         if c not in text_cols:
             df[c] = pd.to_numeric(df[c], errors="coerce")
     return df
+
+
+# Position of each stage on axis 1 of contact_frequency.npy / aa_preference.npy. Mirrors
+# STAGE_INDEX in flexcraft.pipelines.experimental.ligand_bias (that module runs option parsing
+# at import time, so it cannot be imported here).
+STAGE_INDEX = {"stage_1": 0, "stage_2": 1}
+
+
+def attempt_stem(row_index, condition_name, attempt_index, stage=None) -> str:
+    """Filename stem of one attempt's PDBs: predictions/<stem>.pdb. Runs made with the two-stage
+    hallucination append the stage (`..._stage_2`); `stage` is None / "none" / NaN for older runs
+    and for the per-attempt blueprints/ and init/ files, which have no stage."""
+    stem = f"{int(row_index):04d}_{condition_name}_a{int(attempt_index)}"
+    if isinstance(stage, str) and stage in STAGE_INDEX:
+        stem += f"_{stage}"
+    return stem
+
+
+def winner_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per attempt. Runs from before the two-stage hallucination have no `is_winner`
+    column and already have one row per attempt: returned unchanged. Otherwise keep the stage
+    mosaic's selection chose (`is_winner == "True"`), and failed attempts (`"none"`), so that
+    per-attempt indexing (contact[row_index], merge on row_index) cannot double-count."""
+    if "is_winner" not in df.columns:
+        return df
+    return df[df["is_winner"].isin(["True", "none"])].copy()
+
+
+def collapse_stage_axis(array: np.ndarray, df: pd.DataFrame, base_ndim: int) -> np.ndarray:
+    """(N_ROWS, stages, ...) tensor -> (N_ROWS, ...), taking each attempt's winning stage.
+
+    `df` must already be reduced to winner rows. `base_ndim` is the rank of the tensor WITHOUT a
+    stage axis (2 for contact_frequency, 3 for aa_preference); an older tensor of that rank is
+    returned as is. Rows with no winner (failed attempts) stay NaN."""
+    if array.ndim == base_ndim:
+        return array
+    out = np.full((array.shape[0],) + array.shape[2:], np.nan, dtype=array.dtype)
+    ok = df[df["stage"].isin(list(STAGE_INDEX))]
+    for row_index, stage in zip(ok["row_index"].astype(int), ok["stage"]):
+        out[row_index] = array[row_index, STAGE_INDEX[stage]]
+    return out
 
 
 def _short_label(name: str, category: str) -> str:
@@ -126,8 +171,8 @@ def main():
     run_label = (f"{manifest['options'].get('init_mode', 'init-only')} init, "
                  f"{manifest['options'].get('hallucination_steps', 0)} hallucination steps"
                  if "init_mode" in manifest["options"] else "init-only forward pass")
-    contact = np.load(f"{args.run_path}/contact_frequency.npy")     # (N_ROWS, num_aa)
-    aa_pref = np.load(f"{args.run_path}/aa_preference.npy")         # (N_ROWS, num_aa, 20)
+    contact = np.load(f"{args.run_path}/contact_frequency.npy")     # (N_ROWS, [stages,] num_aa)
+    aa_pref = np.load(f"{args.run_path}/aa_preference.npy")         # (N_ROWS, [stages,] num_aa, 20)
 
     n_ok = (df["status"] == "ok").sum()
     print(f"Loaded {len(df)} rows ({n_ok} ok, {len(df) - n_ok} failed) across "
@@ -135,7 +180,9 @@ def main():
     if n_ok < len(df):
         print(df.loc[df["status"] != "ok", ["row_index", "condition_name", "error"]]
               .to_string(index=False))
-    df = df[df["status"] == "ok"].copy()
+    df = winner_rows(df[df["status"] == "ok"].copy())
+    contact = collapse_stage_axis(contact, df, base_ndim=2)
+    aa_pref = collapse_stage_axis(aa_pref, df, base_ndim=3)
 
     order = _condition_order(conditions)
     labels, categories, cond_indices = [], [], []

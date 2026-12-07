@@ -283,6 +283,46 @@ class AF3LikeResult(eqx.Module):
         ipsae = (ptm * mask / mask_count[..., None]).sum(axis=-1).max()
         return ipsae
 
+    def ipsae2(self, chain_index=None, pae_cutoff=10.0, sample_index=None,
+               drop_hydrogens=True, fixed_d0=2.0):
+        """ipSAE2 of the binder (aligned) against all other tokens (scored). Returns (score, n0).
+
+        Unlike `ipsae`, this works on ONE sample's PAE: pass `sample_index` for a multi-sample
+        result (it is an error not to, rather than silently collapsing the sample axis).
+
+        Args:
+            chain_index: boolean (N,) mask of the aligned molecule (the binder). Defaults to the
+                tokens of the first chain.
+            pae_cutoff: Angstrom cutoff, applied only when a protein / nucleic acid is scored.
+            drop_hydrogens: drop ligand hydrogen / unknown-element tokens from the scored set.
+            fixed_d0: d0 used when the scored molecule is not a protein.
+
+        PAE is read as pae[i, j] = error of token j in the frame of token i (row = aligned,
+        column = scored; boltz/model/loss/confidence.py, express_coordinate_in_frame). All
+        non-binder chains are pooled into one scored set. See
+        flexcraft.structure.metrics.ipsae for the definition and its source.
+        """
+        import numpy as np
+        from flexcraft.structure.metrics.ipsae import ipsae2_complex
+        pae = self.pae
+        if not self.is_single_sample:
+            if sample_index is None:
+                raise ValueError(
+                    "ipsae2 needs a single sample's PAE; pass sample_index for a "
+                    "multi-sample result.")
+            pae = pae[sample_index]
+        features = self.data["features"]
+        asym = np.asarray(self.chain_index)
+        if chain_index is None:
+            binder = asym == asym[0]
+        else:
+            binder = np.asarray(chain_index).astype(bool)
+        ref_element = features["ref_element"][0] if "ref_element" in features else None
+        return ipsae2_complex(
+            np.asarray(pae) * 32, binder, np.asarray(self.mol_type),
+            atom_to_token=self.atom_to_token, ref_element=ref_element,
+            drop_hydrogens=drop_hydrogens, pae_cutoff=pae_cutoff, fixed_d0=fixed_d0)
+
     @property
     def ptm_score(self):
         return self.index_ptm_score(self.chain_index)

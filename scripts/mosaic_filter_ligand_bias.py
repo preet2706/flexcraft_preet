@@ -33,9 +33,11 @@ import argparse
 import numpy as np
 import pandas as pd
 
-from plot_ligand_bias import _load_results_csv, _short_label   # same directory
+from plot_ligand_bias import _load_results_csv, _short_label, winner_rows   # same directory
 
-# mosaic_scan.py's _passing()
+# mosaic_scan.py's _passing(). Runs made with the two-stage hallucination record `ipsae2_pass` in
+# their ligands.json options and filter on ipSAE2 instead of ipSAE (see `exact`); the ipsae
+# threshold below is for older runs.
 PASS = dict(ipsae=0.75, plddt=0.80, binder_target_pae=5.0, target_binder_pae=5.0, recovery=0.60)
 
 
@@ -43,7 +45,7 @@ def load(run_path):
     with open(f"{run_path}/results.csv") as f:
         n_cols = len(f.readline().rstrip("\n").split(","))
     df = _load_results_csv(f"{run_path}/results.csv", n_cols=n_cols)
-    return df[(df["status"] == "ok") & (df["category"] != "apo")].copy()
+    return winner_rows(df[(df["status"] == "ok") & (df["category"] != "apo")].copy())
 
 
 def approx(df):
@@ -66,6 +68,9 @@ def exact(run_path, df, args):
     options = manifest["options"]
     num_aa = manifest["num_aa"]
     entries = {c["condition_index"]: c["entry"] for c in manifest["conditions"]}
+    # two-stage runs filter on ipSAE2 with their own threshold; older runs on mosaic's ipSAE
+    use_ipsae2 = "ipsae2_pass" in options
+    ipsae2_cutoff = options.get("ipsae2_pae_cutoff", 10.0)
     num_recycle = args.num_recycle or options.get("num_recycle", 4)
     sampling_steps = args.num_sampling_steps or options.get("num_sampling_steps", 25)
 
@@ -105,7 +110,10 @@ def exact(run_path, df, args):
             mosaic_recovery=float((binder_onehot * prob).sum(axis=-1).mean()),
             mosaic_binder_target_pae=float(pae[:num_aa, num_aa:].mean()),
             mosaic_target_binder_pae=float(pae[num_aa:, :num_aa].mean()),
-            mosaic_ipsae=float(result.ipsae(chain_index=is_binder)))
+            mosaic_ipsae=float(result.ipsae(chain_index=is_binder)),
+            mosaic_ipsae2=float(result.ipsae2(
+                chain_index=is_binder, pae_cutoff=ipsae2_cutoff,
+                sample_index=None if result.is_single_sample else 0)[0]))
 
     rows = []
     for _, r in df.iterrows():
@@ -119,7 +127,9 @@ def exact(run_path, df, args):
         key = jax.random.fold_in(jax.random.key(args.seed), i)
         pred = predict(key, spec)
         m = metrics(onehot, key, pred.result, e)
-        passed = (m["mosaic_ipsae"] > PASS["ipsae"] and m["mosaic_plddt"] > PASS["plddt"]
+        interface_ok = (m["mosaic_ipsae2"] > options["ipsae2_pass"] if use_ipsae2
+                        else m["mosaic_ipsae"] > PASS["ipsae"])
+        passed = (interface_ok and m["mosaic_plddt"] > PASS["plddt"]
                   and m["mosaic_binder_target_pae"] < PASS["binder_target_pae"]
                   and m["mosaic_target_binder_pae"] < PASS["target_binder_pae"]
                   and m["mosaic_recovery"] > PASS["recovery"])
@@ -129,7 +139,8 @@ def exact(run_path, df, args):
                           f"{int(r['attempt_index'])}.pdb")
         rows.append(dict(row_index=i, condition_name=r["condition_name"], category=r["category"],
                          attempt_index=int(r["attempt_index"]), **m, exact_pass=bool(passed)))
-        print(f"[{i:04d}] {r['condition_name']:30s} ipsae {m['mosaic_ipsae']:.2f} plddt "
+        shown = m["mosaic_ipsae2"] if use_ipsae2 else m["mosaic_ipsae"]
+        print(f"[{i:04d}] {r['condition_name']:30s} {'ipsae2' if use_ipsae2 else 'ipsae'} {shown:.2f} plddt "
               f"{m['mosaic_plddt']:.2f} pae {m['mosaic_binder_target_pae']:.1f}/"
               f"{m['mosaic_target_binder_pae']:.1f} rec {m['mosaic_recovery']:.2f} -> "
               f"{'PASS' if passed else 'fail'}", flush=True)

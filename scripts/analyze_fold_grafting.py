@@ -48,7 +48,7 @@ from matplotlib.colors import ListedColormap
 
 from flexcraft.utils import load_pdb
 from plot_ligand_bias import (  # same directory
-    _load_results_csv, _condition_order, _short_label,
+    _load_results_csv, _condition_order, _short_label, winner_rows, attempt_stem,
     CATEGORY_COLOR, CATEGORY_LABEL, CATEGORY_ORDER, BLUE, GREY, INK)
 
 STRICT = dict(rmsd=3.0, plddt=0.80, ipae=5.0, contacts=5, recovery=0.60)
@@ -402,7 +402,7 @@ def _load_run(path):
     with open(f"{path}/results.csv") as f:
         n_cols = len(f.readline().rstrip("\n").split(","))
     df = _load_results_csv(f"{path}/results.csv", n_cols=n_cols)
-    df = df[df["status"] == "ok"].copy()
+    df = winner_rows(df[df["status"] == "ok"].copy())
     df["ipae_A"] = df["interface_pae"] * 32.0
     return df
 
@@ -431,9 +431,12 @@ def main():
     records = []
     for _, r in df.iterrows():
         i, name, a = int(r["row_index"]), r["condition_name"], int(r["attempt_index"])
-        stem = f"{i:04d}_{name}_a{a}.pdb"
+        # blueprints/ and init/ are per attempt; predictions/ is per (attempt, stage) in
+        # two-stage runs and this is the winning stage's
+        stem = attempt_stem(i, name, a) + ".pdb"
+        pred_stem = attempt_stem(i, name, a, r.get("stage")) + ".pdb"
         b_ca, b_dssp, b_comp = _binder(f"{args.run_path}/blueprints/{stem}", binder_only=False)
-        p_ca, p_dssp, _ = _binder(f"{args.run_path}/predictions/{stem}", binder_only=True)
+        p_ca, p_dssp, _ = _binder(f"{args.run_path}/predictions/{pred_stem}", binder_only=True)
         bp_ca[i], pred_ca[i], bp_dssp[i], pred_dssp[i] = b_ca, p_ca, b_dssp, p_dssp
         rec = dict(
             row_index=i, rmsd_to_blueprint=kabsch_rmsd(p_ca, b_ca),
