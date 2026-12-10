@@ -680,6 +680,8 @@ OVERVIEW_COLUMNS = [
     ("ligand_plddt", "ligand pLDDT", 1.0, (0.0, 1.0), None),
     ("iptm", "ipTM", 1.0, (0.0, 1.0), None),
     ("mosaic_ipsae", "ipSAE", 1.0, (0.0, 1.0), 0.75),
+    ("mosaic_ipsae2", "ipSAE2", 1.0, (0.0, 1.0), 0.5),
+    ("halluc_num_nonzero", "# non-zero amino acids\nper position (p > 0.01)", 1.0, None, None),
     ("mosaic_binder_target_pae", "binder→target PAE (Å)\nlower = better", 1.0, (0, 26), 5.0),
     ("mosaic_target_binder_pae", "target→binder PAE (Å)\nlower = better", 1.0, (0, 26), 5.0),
     ("mosaic_recovery", "LigandMPNN\nrecovery", 1.0, (0.1, 0.9), 0.6),
@@ -689,7 +691,10 @@ OVERVIEW_COLUMNS = [
 
 def overview_columns(data):
     """OVERVIEW_COLUMNS, with the blueprint metrics before the burial column when present."""
-    columns = list(OVERVIEW_COLUMNS)
+    # the ipSAE2 panels exist only for runs made with ligand_bias's ipSAE2 scoring
+    columns = [c for c in OVERVIEW_COLUMNS
+               if not c[0].startswith(("mosaic_ipsae2", "halluc_num_nonzero"))
+               or (c[0] in data.columns and pd.to_numeric(data[c[0]], errors="coerce").notna().any())]
     if "blueprint_ca_rmsd" in data.columns and data["blueprint_ca_rmsd"].notna().any():
         top = float(np.ceil(data["blueprint_ca_rmsd"].max() / 5.0) * 5.0)
         columns[-1:-1] = [
@@ -723,6 +728,9 @@ def fig_overview(data, ordered, args, path, dpi):
     rng = np.random.default_rng(0)
 
     for ax, (key, title, scale, xlim, thr) in zip(axes, columns):
+        if xlim is None:                              # auto range (e.g. the ipSAE2 n0 count)
+            top = float(np.nanmax(pd.to_numeric(data[key], errors="coerce")))
+            xlim = (0, max(1.0, float(np.ceil(top * 1.05))))
         if key == "buried_fraction":                  # the three burial classes as bands
             ax.axvspan(0, args.surface_max, color=CLASS_COLOR["surface"], alpha=0.55, zorder=0)
             ax.axvspan(args.surface_max, args.pocket_min, color=CLASS_COLOR["partial"],

@@ -16,7 +16,10 @@ runs/manuscript_plots/v1/):
 Panels:
 
     a  schematic -- blueprint -> ProteinMPNN logits -> hallucination -> blueprint comparison
-    b  pMPNN init vs monomer hallucination vs binder hallucination (Boltz-2)
+    b  designability of the initial salad blueprint (% of 10 ProteinMPNN sequences that Boltz-2
+       refolds: C-alpha RMSD < 2 A and pLDDT > 0.8; scripts/compute_designability.py) vs fold
+       recovery (DSSP identity), monomer (landscape) and binder (mosaic) as separate plots, each
+       as a scatter and as a 2D histogram with KDE contours (v3 changed: replaces the KDEs)
     c  fold vs placement recovery, per model, per target, at two distogram loss weights
     d  one example: fold recovered, placement lost
     e  schematic -- averaging several blueprints, and the temperature that controls softness
@@ -107,15 +110,13 @@ TITRATION_RUNS = {
     "protenix_v2": "averaging/titration_protenixV2",
 }
 
-# panel b conditions (all Boltz-2). PANEL_B_LEGEND is the wording that goes in the legend, in the
-# same order as panel_b_data(); the dict keys below stay as the internal condition names used in
-# panel_data/panel_b_conditions.csv.
+# panel b runs. All Boltz-2; each run is scored against its OWN saved salad blueprints.
 LANDSCAPE_DIRECT = "landscape/test_run"
 LANDSCAPE_HAL = "landscape/test_run_hallucinate"
 MOSAIC_BINDER = "mosaic/mosaic_scan_n30"
-PANEL_B_LEGEND = ["Initial monomer prediction (n=1000)",
-                  "Hallucinated monomer design (n=100)",
-                  "Hallucinated binder design (n=390)"]
+# which style the assembled main figure uses for panel b ("density" | "scatter"); both are always
+# written as standalone panels
+PANEL_B_STYLE = "density"
 
 # panel d example: a *passing* Boltz-2 binder design whose fold matches the blueprint to 0.66 A
 # but which sits on the opposite face of the target (epitope recall 0, centroid drift 39 A).
@@ -229,19 +230,63 @@ def load_titration(model):
     return b
 
 
+# Panel b: designability of the initial salad backbone vs fold recovery of the final prediction.
+# Designability = % of 10 ProteinMPNN sequences that Boltz-2 refolds onto the blueprint
+# (C-alpha RMSD < 2 A and pLDDT > 0.8), computed by scripts/compute_designability.py. Fold
+# recovery = DSSP identity to the blueprint (x100), the same quantity panel c plots.
+# x = fold recovery (continuous), y = designability (only takes the values 0, 10, ..., 100)
+# The fold-recovery axis is shared by both panels and derived from the data (_b_fold_lim), so the
+# monomer -> binder shift is read off one scale. Designability keeps the full 0-100 range: the
+# point of the panel is that it stays high and spread out while fold recovery moves.
+
+
+def _read_designability(run):
+    """designability.csv plus any designability.shard{i}of{n}.csv that compute_designability.py
+    --shard wrote (so a merge is not needed, and a run that is still going can be plotted)."""
+    import glob
+    base = os.path.join(RUNS, run, "designability")
+    files = [f for f in [base + ".csv"] + sorted(glob.glob(base + ".shard*of*.csv"))
+             if os.path.isfile(f)]
+    if not files:
+        print(f"  WARNING: no {base}*.csv -- run scripts/compute_designability.py first; "
+              f"panel b will be empty for {run}")
+        return None
+    des = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+    keys = [k for k in ("target", "attempt") if k in des]
+    des = des.drop_duplicates(subset=keys, keep="last")
+    print(f"  designability: {run}: {len(des)} blueprints scored")
+    return des
+
+
+def _b_series(run, results_filter, label, color):
+    """One panel-b series: per-design designability and fold recovery for one run."""
+    res = pd.read_csv(os.path.join(RUNS, run, "results.csv"))
+    res = _dedup(results_filter(res))
+    des = _read_designability(run)
+    keys = [k for k in ("target", "attempt") if des is not None and k in des and k in res]
+    if des is None:
+        merged = res.iloc[0:0].assign(designability_pct=np.nan)
+    else:
+        merged = res.merge(des[keys + ["designability_pct", "n_pass", "mean_scrmsd"]],
+                           on=keys, how="inner")
+    out = merged.assign(fold_recovery_pct=100.0 * merged.dssp_identity)
+    cols = [c for c in ("target", "attempt", "designability_pct", "n_pass", "mean_scrmsd",
+                        "fold_recovery_pct") if c in out]
+    return dict(run=run, label=label, color=color, df=out[cols].reset_index(drop=True),
+                n_results=len(res))
+
+
 def panel_b_data():
-    """Three Boltz-2 settings. All three are unpaired -- different blueprints, different runs."""
-    direct = pd.read_csv(os.path.join(RUNS, LANDSCAPE_DIRECT, "results.csv"))
-    direct = direct[(direct.stage == "direct") & (direct.init == "soft")]
-    hal = pd.read_csv(os.path.join(RUNS, LANDSCAPE_HAL, "results.csv"))
-    hal = hal[hal.stage == "stage_1"]
-    binder = pd.read_csv(os.path.join(RUNS, MOSAIC_BINDER, "results.csv"))
-    binder = binder[binder.stage == "stage_2"]
-    return [
-        ("ProteinMPNN init, no hallucination", direct, SERIES[0]),
-        ("Hallucination, monomer", hal, PALETTE[3]),
-        ("Hallucination, binder", binder, SERIES[2]),
+    """Monomer (landscape) and binder (mosaic) series. Unpaired: each run has its own blueprints."""
+    monomer = [
+        _b_series(LANDSCAPE_DIRECT, lambda d: d[(d.stage == "direct") & (d.init == "soft")],
+                  "Initial monomer prediction", SERIES[0]),
+        _b_series(LANDSCAPE_HAL, lambda d: d[d.stage == "stage_1"],
+                  "Hallucinated monomer", PALETTE[3]),
     ]
+    binder = [_b_series(MOSAIC_BINDER, lambda d: d[d.stage == "stage_2"],
+                        "Hallucinated binder", SERIES[2])]
+    return dict(monomer=monomer, binder=binder)
 
 
 def panel_c_data():
@@ -500,160 +545,355 @@ def panel_a(ax):
             style="italic")
 
 
-def kde_curve(values, xlim, scale=1.0):
-    """Silverman-bandwidth KDE on a fixed grid, matching scripts/plot_mosaic_scan.py's `_kde`.
-
-    Returns (grid, density) rather than drawing, so the caller can normalise a whole sub-panel's
-    curves by one common factor before plotting -- that keeps the three settings comparable in
-    height while giving the y axis round numbers instead of raw 1/unit densities.
-    """
-    v = np.asarray(pd.to_numeric(values, errors="coerce"), dtype=float) * scale
-    v = v[np.isfinite(v)]
-    if v.size < 3 or np.isclose(v.std(), 0.0):
-        return None, None
-    lo, hi = xlim
-    pad = 0.05 * (hi - lo + 1e-9)
-    grid = np.linspace(lo - pad, hi + pad, 512)
-    return grid, gaussian_kde(v, bw_method="silverman")(grid)
+def _spearman(df):
+    from scipy.stats import spearmanr
+    d = df.dropna(subset=["designability_pct", "fold_recovery_pct"])
+    if len(d) < 3 or d.designability_pct.nunique() < 2 or d.fold_recovery_pct.nunique() < 2:
+        return float("nan")
+    return float(spearmanr(d.designability_pct, d.fold_recovery_pct)[0])
 
 
-PANEL_B_METRICS = [("dssp_identity", "DSSP identity [%]", (30.0, 100.0), 100.0),
-                   ("rmsd_to_blueprint", "C$\\alpha$-RMSD to blueprint [Å]", (0.0, 20.0), 1.0),
-                   # pLDDT is a confidence score, not a percentage: 0-100, no unit in brackets
-                   ("plddt", "pLDDT", (40.0, 100.0), 100.0)]
+def _b_label(s, short=False):
+    d = s["df"].dropna(subset=["designability_pct", "fold_recovery_pct"])
+    rho = _spearman(d)
+    stats = f"n={len(d)}" + ("" if np.isnan(rho) else f", $\\rho$={rho:.2f}")
+    if short:   # assembled-figure size: n goes in the caption
+        name = B_SHORT.get(s["label"], s["label"])
+        return f"{name}" + ("" if np.isnan(rho) else f", $\\rho$={rho:.2f}")
+    return f"{s['label']} ({stats})"
 
 
-def panel_b(fig, rect, data, gap_x=0.075, gap_y=0.115, legend_dy=0.030, legend_fs=6.2,
-            fs=6.3, lw=1.4, ylabel_every=False, compact_labels=False, layout="row",
-            legend_ncol=1, minimal_yticks=None, legend_top=False):
-    """KDE small multiples -- one metric each, three settings, Boltz-2 throughout.
+B_SHORT = {"Initial monomer prediction": "Initial", "Hallucinated monomer": "Halluc.",
+           "Hallucinated binder": "Halluc."}
+B_TITLES = dict(monomer="Monomer (landscape)", binder="Binder (mosaic)")
 
-    The three fraction-valued metrics are shown as percentages so every axis can carry a unit in
-    square brackets; Cal-RMSD is already in Angstrom. Densities are normalised per sub-panel
-    (one common factor for all three curves), so the y axis is 'Density [a.u.]'.
 
-    Every sub-panel carries the SAME normalised density axis, so it is drawn once: only the
-    left-most sub-panel of each row keeps the label, the ticks and the left spine. `layout`
-    picks "row" (1x4, one shared axis for the whole block -- the most compact) or "grid" (2x2,
-    one per row), since a 1x4 row needs about 5 in of width to stay legible.
-    """
-    metrics = list(PANEL_B_METRICS)
-    if compact_labels:
-        # In the assembled figure each sub-panel is ~0.75 in wide and the full labels run off the
-        # page; the standalone panel keeps the long form.
-        short = ["DSSP identity [%]", "C$\\alpha$-RMSD [Å]", "pLDDT"]
-        metrics = [(m[0], s, m[2], m[3]) for m, s in zip(metrics, short)]
+def _b_axes(fig, rect, gap_x, marginal, n=2):
+    """`n` main axes side by side filling `rect`, each with a short fold-recovery marginal strip
+    on top (that strip is what makes the monomer -> binder shift readable at a glance)."""
     left, bottom, width, height = rect
-    ncol = len(metrics) if layout == "row" else 2
-    nrow = 1 if layout == "row" else 2
-    cw = (width - gap_x * (ncol - 1)) / ncol
-    chh = (height - gap_y * (nrow - 1)) / nrow
-    axes = []
-    for i, (col, label, xlim, scale) in enumerate(metrics):
-        ax = fig.add_axes([left + (i % ncol) * (cw + gap_x),
-                           bottom + (nrow - 1 - i // ncol) * (chh + gap_y), cw, chh])
-        axes.append(ax)
-        curves = [(kde_curve(df[col], xlim, scale), color) for _, df, color in data]
-        peak = max((d.max() for (g, d), _ in curves if d is not None), default=1.0)
-        for (grid, dens), color in curves:
+    cw = (width - gap_x * (n - 1)) / n
+    mh = height * 0.20 if marginal else 0.0
+    gap_y = height * 0.025 if marginal else 0.0
+    axes, marg_axes = [], []
+    for i in range(n):
+        x0 = left + i * (cw + gap_x)
+        axes.append(fig.add_axes([x0, bottom, cw, height - mh - gap_y]))
+        marg_axes.append(fig.add_axes([x0, bottom + height - mh, cw, mh]) if marginal else None)
+    return axes, marg_axes
+
+
+def _jitter(x, seed, amp):
+    return x + np.random.default_rng(seed).uniform(-amp, amp, size=len(x))
+
+
+def _bandwidth(v, floor, smooth=1.0):
+    """Per-axis Gaussian bandwidth (Silverman's rule of thumb), never below `floor`.
+
+    Computed on the ORIGINAL sample, never on the mirrored one: scipy's automatic bandwidth is a
+    factor times the spread of whatever it is handed, so mirrored copies (which span three times
+    the range) would silently triple the smoothing.
+    """
+    v = np.asarray(v, float)
+    n = max(len(v), 2)
+    sd = float(v.std(ddof=1))
+    q75, q25 = np.percentile(v, [75, 25])
+    iqr = float(q75 - q25)
+    spread = min(sd, iqr / 1.349) if iqr > 0 else sd
+    if not np.isfinite(spread) or spread <= 0:
+        spread = sd if sd > 0 else 1.0
+    return max(0.9 * spread * n ** (-0.2) * smooth, floor)
+
+
+def _mirror(v, lo, hi):
+    """A sample plus its reflections in both bounds; a kernel sum over it does not leak past them."""
+    return np.concatenate([v, 2 * lo - v, 2 * hi - v])
+
+
+def _kde1d(v, grid, lo, hi, smooth=1.0, floor=1.2):
+    """1D density on `grid`, reflected at `lo`/`hi`. Explicit kernel sum, see _bandwidth."""
+    v = np.asarray(v, float)
+    v = v[np.isfinite(v)]
+    if len(v) < 5 or v.std() <= 0:
+        return None
+    h = _bandwidth(v, floor, smooth)
+    s = _mirror(v, lo, hi)
+    dens = np.exp(-0.5 * ((grid[:, None] - s[None, :]) / h) ** 2).sum(axis=1)
+    return dens / (len(v) * h * np.sqrt(2 * np.pi))
+
+
+def _kde2d(x, y, gx, gy, xb, yb, smooth=1.0):
+    """Smooth 2D density on the gx x gy grid, as a separable Gaussian kernel sum.
+
+    Reflected at the fold-recovery ceiling (xb[1] = 100 %) and at both designability bounds
+    (yb = 0/100 %), which is where the data piles up; the low fold-recovery side is open, since
+    nothing bounds it in practice. Bandwidths come from the unmirrored sample (see _bandwidth),
+    with a floor on the designability axis because it only takes the values 0, 10, ..., 100.
+    """
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    ok = np.isfinite(x) & np.isfinite(y)
+    x, y = x[ok], y[ok]
+    if len(x) < 8 or x.std() <= 0 or y.std() <= 0:
+        return None, None, None
+    hx = _bandwidth(x, 1.2, smooth)
+    hy = _bandwidth(y, 6.0, smooth)
+    xs = np.concatenate([x, 2 * xb[1] - x, x, x])              # mirror at fold = 100 %
+    ys = np.concatenate([y, y, 2 * yb[0] - y, 2 * yb[1] - y])  # and at designability 0 / 100 %
+    kx = np.exp(-0.5 * ((gx[:, None] - xs[None, :]) / hx) ** 2)   # (nx, m)
+    ky = np.exp(-0.5 * ((gy[:, None] - ys[None, :]) / hy) ** 2)   # (ny, m)
+    dens = ky @ kx.T                                              # (ny, nx)
+    xx, yy = np.meshgrid(gx, gy)
+    return xx, yy, dens
+
+
+def _hdr_levels(density, masses):
+    """Density thresholds whose superlevel sets enclose the given probability masses."""
+    flat = np.sort(density.ravel())[::-1]
+    cum = np.cumsum(flat) / flat.sum()
+    out = []
+    for m in masses:
+        lvl = float(flat[min(np.searchsorted(cum, m), len(flat) - 1)])
+        if not out or lvl > out[-1] * 1.0001:
+            out.append(lvl)
+    return sorted(out)
+
+
+def _b_fold_lim(data, tail=0.01):
+    """Shared fold-recovery axis over every series, so the two panels sit on one scale.
+
+    The lower end is the `tail` quantile rounded down, not the minimum: a handful of collapsed
+    designs down at 30 % would otherwise leave two thirds of the panel empty and flatten the very
+    shift the panel is about. Designs left of the limit are counted and reported by panel_b_data's
+    caller, never dropped from the CSV or from the statistics in the legend.
+    """
+    vals = [s["df"].fold_recovery_pct.dropna() for k in ("monomer", "binder")
+            for s in data.get(k, [])]
+    vals = [v for v in vals if len(v)]
+    if not vals:
+        return (40.0, 100.5)
+    v = pd.concat(vals)
+    lo = 5 * np.floor(v.quantile(tail) / 5) - 2.0
+    return (float(max(0.0, min(lo, 95.0))), 100.5)
+
+
+def panel_b_contrast(data, cut=70.0):
+    """Binder vs monomer fold recovery, tested rather than eyeballed.
+
+    Both comparisons are printed on purpose. Against the HALLUCINATED monomer (the matched
+    control) the medians are the same and only the lower tail differs; against the initial
+    ProteinMPNN prediction the whole distribution shifts, but that gap also contains the cost of
+    hallucination itself, which has nothing to do with the target.
+    """
+    from scipy.stats import mannwhitneyu, fisher_exact
+    series = {s["label"]: s["df"].fold_recovery_pct.dropna()
+              for k in ("monomer", "binder") for s in data.get(k, [])}
+    binder = next((v for k, v in series.items() if "binder" in k.lower()), None)
+    if binder is None or len(binder) < 10:
+        return "  (no binder designs scored yet -- no contrast)"
+    lines = []
+    for label, v in series.items():
+        if "binder" in label.lower() or len(v) < 10:
+            continue
+        p_med = mannwhitneyu(v, binder, alternative="greater")[1]
+        tb, nb, tv, nv = int((binder < cut).sum()), len(binder), int((v < cut).sum()), len(v)
+        p_tail = fisher_exact([[tb, nb - tb], [tv, nv - tv]], alternative="greater")[1]
+        lines.append(f"  binder vs {label.lower()}: median {binder.median():.0f} vs {v.median():.0f} %"
+                     f" (Mann-Whitney p={p_med:.2g}); below {cut:.0f} %: "
+                     f"{100 * tb / nb:.0f} % vs {100 * tv / nv:.0f} % (Fisher p={p_tail:.2g})")
+    return "\n".join(lines)
+
+
+def _b_clipped(data, xlim):
+    """How many designs fall left of the fold-recovery limit (they are off the panel, not dropped)."""
+    out = {}
+    for key in ("monomer", "binder"):
+        n = sum(int((s["df"].fold_recovery_pct.dropna() < xlim[0]).sum())
+                for s in data.get(key, []))
+        if n:
+            out[key] = n
+    return out
+
+
+def _b_style_axes(ax, title, fs, xlim, ylabel=True, empty=False, title_on=None):
+    ax.set_xlim(*xlim)
+    ax.set_ylim(-7, 107)
+    ax.set_yticks([0, 25, 50, 75, 100])
+    ax.set_xlabel("Fold recovery [%]", fontsize=fs, labelpad=1.5)
+    if ylabel:
+        ax.set_ylabel("Designability [%]", fontsize=fs, labelpad=1.5)
+    else:
+        ax.tick_params(labelleft=False)
+    (title_on or ax).set_title(title, fontsize=fs, fontweight="bold", pad=3)
+    tidy(ax, grid=None)
+    bolden(ax, fs=fs - 0.3)
+    if empty:
+        ax.text(0.5, 0.5, "designability.csv\nnot computed yet", transform=ax.transAxes,
+                ha="center", va="center", fontsize=fs, color=INK2)
+
+
+B_TAIL_CUT = 70.0   # "fold lost": the binder/monomer difference lives in this tail, not the median
+
+
+def _b_ref_handle(label, short=False, color=TARGET_GREY):
+    """Legend entry for the grey dashed monomer curve repeated in the binder panel."""
+    if not label:
+        return ()
+    text = "Monomer (ref.)" if short else f"{label} (reference)"
+    return (plt.Line2D([], [], color=color, lw=1.4, ls=(0, (3, 1.6)), label=text),)
+
+
+def _b_tail_note(ax, series, fs, cut=B_TAIL_CUT):
+    """Share of designs below `cut` % fold recovery, per series, in the empty lower-left corner."""
+    bits = []
+    for ser in series:
+        v = ser["df"].fold_recovery_pct.dropna()
+        if len(v):
+            bits.append(f"{100 * (v < cut).mean():.0f} %")
+    if bits:
+        ax.text(0.025, 0.025, f"< {cut:.0f} % fold: " + " / ".join(bits), transform=ax.transAxes,
+                ha="left", va="bottom", fontsize=fs - 0.8, color=INK2)
+
+
+def _b_legend(ax, series, fs, loc="upper left", short=False, extra=()):
+    handles = [plt.Line2D([], [], color=s["color"], lw=2.0, label=_b_label(s, short))
+               for s in series if len(s["df"].dropna(subset=["designability_pct"]))]
+    handles += list(extra)
+    if handles:
+        ax.legend(handles=handles, loc=loc, frameon=False, handlelength=1.2, handletextpad=0.5,
+                  labelspacing=0.3, borderpad=0.2, prop=dict(size=fs, weight="bold"))
+
+
+def _b_marg_curves(data, xlim, n=400):
+    """Fold-recovery densities for every series, on one grid and one normalisation.
+
+    Returns (grid, {panel: [(density, colour, median), ...]}, peak). Sharing `peak` across both
+    panels is the point: the binder strip is then directly comparable with the monomer one, which
+    is how the shift to lower fold recovery reads off the figure.
+    """
+    grid = np.linspace(xlim[0], xlim[1], n)
+    out, peak = {}, 0.0
+    for key in ("monomer", "binder"):
+        rows = []
+        for ser in data.get(key, []):
+            d = ser["df"].fold_recovery_pct.dropna()
+            dens = _kde1d(d.values, grid, 0.0, 100.0)
             if dens is None:
                 continue
-            dens = dens / peak
-            ax.plot(grid, dens, color=color, lw=lw, zorder=3)
-            ax.fill_between(grid, dens, color=color, alpha=0.15, lw=0, zorder=2)
-        ax.set_xlim(*xlim)
-        ax.set_ylim(0, 1.12)
-        # the density axis is identical in all four sub-panels, so it is drawn once per row
-        first_in_row = ylabel_every or i % ncol == 0
-        if first_in_row:
-            # at main-figure size a sub-panel is <0.5 in tall and three y ticks collide
-            minimal = compact_labels if minimal_yticks is None else minimal_yticks
-            ax.set_yticks([0, 1.0] if minimal else [0, 0.5, 1.0])
-            ax.set_yticklabels(["0", "1"] if minimal else ["0", "0.5", "1"])
-            ax.set_ylabel("Density [a.u.]", fontsize=fs, labelpad=1.5)
-        else:
-            ax.set_yticks([])
-            ax.spines["left"].set_visible(False)
-        ax.set_xlabel(label, fontsize=fs, labelpad=1.5)
-        tidy(ax, grid=None)
-        bolden(ax, fs=fs - 0.3)
-    handles = [plt.Line2D([], [], color=c, lw=2.0, label=lab) for lab, (_, _, c) in
-               zip(PANEL_B_LEGEND, data)]
-    # legend_dy is the gap between the legend and the nearest edge of the plot block
-    loc, anchor_y = (("lower center", bottom + height + legend_dy) if legend_top
-                     else ("upper center", bottom - legend_dy))
-    fig.legend(handles=handles, loc=loc, bbox_to_anchor=(left + width / 2, anchor_y),
-               ncol=legend_ncol, frameon=False, handlelength=1.4, handletextpad=0.6,
-               labelspacing=0.5, columnspacing=1.6, borderpad=0,
-               prop=dict(size=legend_fs, weight="bold"))
+            rows.append((dens, ser["color"], float(d.median()), ser["label"]))
+            peak = max(peak, float(dens.max()))
+        out[key] = rows
+    return grid, out, (peak if peak > 0 else 1.0)
+
+
+def _b_reference(marg):
+    """The monomer curve repeated in the binder panel: the HALLUCINATED monomer where it exists.
+
+    That is the like-for-like control -- same two-stage hallucination, no target -- so the
+    difference it shows is the target's doing. Comparing the binder against the *initial*
+    ProteinMPNN prediction instead would fold the cost of hallucination itself into the gap.
+    """
+    rows = marg.get("monomer") or []
+    for dens, _c, _m, label in rows:
+        if "alluc" in label:
+            return dens, label
+    return (rows[0][0], rows[0][3]) if rows else (None, None)
+
+
+def _b_marginal(ax, grid, rows, peak, xlim, lw, reference=None, ref_color=TARGET_GREY):
+    """One fold-recovery density strip above a panel. `reference` (the monomer curve) is repeated
+    in the binder panel as a grey dashed outline, so the shift is visible inside that panel too."""
+    if not rows and reference is None:
+        ax.axis("off")
+        return
+    if reference is not None:
+        ax.plot(grid, reference / peak, color=ref_color, lw=lw * 0.8, ls=(0, (3, 1.6)), zorder=2)
+    for dens, color, med, _label in rows:
+        ax.fill_between(grid, dens / peak, color=color, alpha=0.22, lw=0, zorder=3)
+        ax.plot(grid, dens / peak, color=color, lw=lw, zorder=4)
+        ax.plot([med], [0.0], marker="v", color=color, markersize=2.8, clip_on=False, zorder=5)
+    ax.set_xlim(*xlim)
+    ax.set_ylim(0, 1.15)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+
+
+def panel_b_scatter(fig, rect, data, fs=8.0, legend_fs=6.5, gap_x=0.08, s=7.0, alpha=0.45,
+                    jitter=2.2, share_y=False, which=("monomer", "binder"),
+                    short_legend=False, marginal=True, lw=1.4):
+    """Plain scatter: one marker per design, y jittered inside its designability level (designability
+    only takes the values 0, 10, ..., 100). A fold-recovery density strip sits on top."""
+    axes, margs = _b_axes(fig, rect, gap_x, marginal, n=len(which))
+    xlim = _b_fold_lim(data)
+    grid, marg, peak = _b_marg_curves(data, xlim)
+    ref, ref_label = _b_reference(marg)
+    for k, (ax, mg, key) in enumerate(zip(axes, margs, which)):
+        series = data[key]
+        empty = all(s["df"].dropna(subset=["designability_pct"]).empty for s in series)
+        for j, ser in enumerate(series):
+            d = ser["df"].dropna(subset=["designability_pct", "fold_recovery_pct"])
+            ax.scatter(d.fold_recovery_pct.values,
+                       _jitter(d.designability_pct.values, 17 + j, jitter), s=s,
+                       color=ser["color"], alpha=alpha, lw=0, zorder=3 + j, rasterized=True)
+        _b_style_axes(ax, B_TITLES[key], fs, xlim, ylabel=not (share_y and k > 0), empty=empty,
+                      title_on=mg)
+        show_ref = key == "binder" and ref is not None
+        if mg is not None:
+            _b_marginal(mg, grid, marg.get(key, []), peak, xlim, lw,
+                        reference=ref if show_ref else None)
+        _b_legend(ax, series, legend_fs, short=short_legend,
+                  extra=_b_ref_handle(ref_label, short_legend) if show_ref else ())
+        if not empty:
+            _b_tail_note(ax, series, fs)
     return axes
 
 
-def panel_b_ridge(fig, rect, data, fs=8.0, legend_fs=7.0, legend_dy=0.055, rmsd_frac=0.27,
-                  gap=0.045, lw=1.4):
-    """Alternative panel b: the three percentage metrics stacked in ONE axes.
+def panel_b_density(fig, rect, data, fs=8.0, legend_fs=6.5, gap_x=0.08, lw=0.9, marginal=True,
+                    share_y=False, which=("monomer", "binder"), short_legend=False, smooth=1.0,
+                    fill_masses=(0.95, 0.8, 0.6, 0.4, 0.2)):
+    """Smooth filled KDE contours (no binned blocks): each band encloses a share of the designs,
+    from 95 % (lightest) to 20 % (darkest), in tints of the series' palette colour. The density is
+    mirrored at fold = 100 % and designability = 0/100 %, so no band leaks past the data range.
 
-    Fold recovery, pLDDT and ProteinMPNN recovery are all 0-100 on the same scale, so they do not
-    need three separate x axes -- they become three offset baselines of one ridgeline, which
-    replaces the repeated 'Density [a.u.]' axis with a metric name per row. Ca-RMSD is in
-    Angstrom and cannot share that axis, so it keeps a narrow panel of its own. Two axes instead
-    of four, one x label each.
-    """
-    pct = [m for m in PANEL_B_METRICS if m[0] != "rmsd_to_blueprint"]
-    rmsd = next(m for m in PANEL_B_METRICS if m[0] == "rmsd_to_blueprint")
-    left, bottom, width, height = rect
-    w_rmsd = width * rmsd_frac
-    w_main = width - w_rmsd - gap
-    ax = fig.add_axes([left, bottom, w_main, height])
-    ax_r = fig.add_axes([left + w_main + gap, bottom, w_rmsd, height])
-
-    xlim = (0.0, 100.0)
-    row_h = 1.0          # spacing between baselines
-    amp = 0.82           # peak height of a curve, in row_h units
-    for row, (col, label, _ignore, scale) in enumerate(pct[::-1]):
-        base = row * row_h
-        curves = [(kde_curve(df[col], xlim, scale), color) for _, df, color in data]
-        peak = max((d.max() for (g, d), _ in curves if d is not None), default=1.0)
-        ax.axhline(base, color=GRID, lw=0.7, zorder=1)
-        for (grid, dens), color in curves:
+    The first series of each axes is filled; further series (the hallucinated monomers) are drawn
+    as contour lines only, so two series never fight over the same fill."""
+    axes, margs = _b_axes(fig, rect, gap_x, marginal, n=len(which))
+    xlim = _b_fold_lim(data)
+    gx = np.linspace(xlim[0], xlim[1], 220)
+    gy = np.linspace(-7, 107, 220)
+    grid, marg, peak = _b_marg_curves(data, xlim)
+    ref, ref_label = _b_reference(marg)
+    for k, (ax, mg, key) in enumerate(zip(axes, margs, which)):
+        series = data[key]
+        empty = all(s["df"].dropna(subset=["designability_pct"]).empty for s in series)
+        for j, ser in enumerate(series):
+            d = ser["df"].dropna(subset=["designability_pct", "fold_recovery_pct"])
+            xx, yy, dens = _kde2d(d.fold_recovery_pct, d.designability_pct, gx, gy,
+                                  (xlim[0], 100.0), (0.0, 100.0), smooth=smooth)
             if dens is None:
                 continue
-            y = base + amp * dens / peak
-            ax.fill_between(grid, base, y, color=color, alpha=0.18, lw=0, zorder=2 + row)
-            ax.plot(grid, y, color=color, lw=lw, zorder=6 + row)
-    ax.set_xlim(*xlim)
-    ax.set_ylim(-0.06, (len(pct) - 1) * row_h + amp + 0.16)
-    ax.set_yticks([r * row_h for r in range(len(pct))])
-    ax.set_yticklabels([m[1].replace(" [%]", "").replace("ProteinMPNN", "pMPNN")
-                        for m in pct[::-1]], fontsize=fs)
-    ax.set_xlabel("Recovery / confidence [%]", fontsize=fs, labelpad=1.5)
-    tidy(ax, grid=None)
-    ax.spines["left"].set_visible(False)
-    ax.tick_params(axis="y", length=0)
-    bolden(ax, fs=fs - 0.5)
-
-    curves = [(kde_curve(df[rmsd[0]], rmsd[2], rmsd[3]), color) for _, df, color in data]
-    peak = max((d.max() for (g, d), _ in curves if d is not None), default=1.0)
-    for (grid, dens), color in curves:
-        if dens is None:
-            continue
-        ax_r.fill_between(grid, dens / peak, color=color, alpha=0.18, lw=0, zorder=2)
-        ax_r.plot(grid, dens / peak, color=color, lw=lw, zorder=3)
-    ax_r.set_xlim(*rmsd[2])
-    ax_r.set_ylim(0, 1.12)
-    ax_r.set_yticks([])
-    ax_r.set_xlabel("C$\\alpha$-RMSD [Å]", fontsize=fs, labelpad=1.5)
-    tidy(ax_r, grid=None)
-    ax_r.spines["left"].set_visible(False)
-    bolden(ax_r, fs=fs - 0.5)
-
-    handles = [plt.Line2D([], [], color=c, lw=2.0, label=lab) for lab, (_, _, c) in
-               zip(PANEL_B_LEGEND, data)]
-    fig.legend(handles=handles, loc="upper center",
-               bbox_to_anchor=(left + width / 2, bottom - legend_dy), ncol=1, frameon=False,
-               handlelength=1.4, handletextpad=0.6, labelspacing=0.5, borderpad=0,
-               prop=dict(size=legend_fs, weight="bold"))
-    return [ax, ax_r]
+            if j == 0:
+                levels = _hdr_levels(dens, fill_masses)
+                shades = np.linspace(0.16, 0.92, len(levels))
+                ax.contourf(xx, yy, dens, levels=levels + [dens.max() * 1.01],
+                            colors=[tint(ser["color"], a) for a in shades], zorder=2)
+                ax.contour(xx, yy, dens, levels=levels, colors=[tint(ser["color"], 0.55)],
+                           linewidths=lw * 0.6, zorder=3)
+            else:
+                ax.contour(xx, yy, dens, levels=_hdr_levels(dens, (0.8, 0.5, 0.25)),
+                           colors=[shade(ser["color"], 0.85)], linewidths=lw * 1.3, zorder=4 + j)
+        _b_style_axes(ax, B_TITLES[key], fs, xlim, ylabel=not (share_y and k > 0), empty=empty,
+                      title_on=mg)
+        show_ref = key == "binder" and ref is not None
+        if mg is not None:
+            _b_marginal(mg, grid, marg.get(key, []), peak, xlim, lw * 1.5,
+                        reference=ref if show_ref else None)
+        _b_legend(ax, series, legend_fs, short=short_legend,
+                  extra=_b_ref_handle(ref_label, short_legend) if show_ref else ())
+        if not empty:
+            _b_tail_note(ax, series, fs)
+    return axes
 
 
 def _c_legend(fig, x, y, ncol, fs):
@@ -1230,14 +1470,10 @@ def write_panel_data(data_dir, data, example):
     data["f"].to_csv(os.path.join(data_dir, "panel_f_threshold_per_replicate.csv"), index=False)
     panel_f_summary(data["f"]).to_csv(
         os.path.join(data_dir, "panel_f_threshold_mean_sem.csv"), index=False)
-    rows = []
-    for name, df, _ in data["b"]:
-        for metric in ("dssp_identity", "rmsd_to_blueprint", "plddt"):
-            v = pd.to_numeric(df[metric], errors="coerce")
-            rows.append(dict(condition=name, metric=metric, n=int(v.notna().sum()),
-                             mean=v.mean(), median=v.median(),
-                             q05=v.quantile(0.05), q95=v.quantile(0.95)))
-    pd.DataFrame(rows).to_csv(os.path.join(data_dir, "panel_b_conditions.csv"), index=False)
+    for key in ("monomer", "binder"):
+        frames = [ser["df"].assign(run=ser["run"], series=ser["label"]) for ser in data["b"][key]]
+        pd.concat(frames, ignore_index=True).to_csv(
+            os.path.join(data_dir, f"panel_b_{key}.csv"), index=False)
     pd.DataFrame([example]).to_csv(os.path.join(data_dir, "panel_d_example.csv"), index=False)
 
 
@@ -1248,9 +1484,12 @@ def build(out_dir, data, dpi=400):
     # row 1 ------------------------------------------------------------------
     panel_a(fig.add_axes([0.040, 0.760, 0.530, 0.205]))
     panel_letter(fig, 0.008, 0.990, "a")
-    panel_b(fig, (0.655, 0.775, 0.325, 0.085), data["b"], gap_x=0.030, gap_y=0.0,
-            legend_dy=0.012, legend_fs=5.6, fs=5.8, compact_labels=True, layout="row",
-            legend_ncol=1, minimal_yticks=True, legend_top=True)
+    if PANEL_B_STYLE == "scatter":
+        panel_b_scatter(fig, (0.655, 0.778, 0.325, 0.100), data["b"], fs=5.8, legend_fs=4.6,
+                        gap_x=0.045, s=2.2, share_y=True, short_legend=True, marginal=True)
+    else:
+        panel_b_density(fig, (0.655, 0.778, 0.325, 0.100), data["b"], fs=5.8, legend_fs=4.6,
+                        gap_x=0.045, share_y=True, short_legend=True, marginal=True)
     panel_letter(fig, 0.592, 0.990, "b")
 
     # row 2 ------------------------------------------------------------------
@@ -1287,15 +1526,13 @@ def build_single_panels(out_dir, data):
     panel_a(fig.add_axes([0.01, 0.03, 0.98, 0.94]))
     made.append(("a_schematic_workflow", fig))
 
-    fig = plt.figure(figsize=(7.0, 2.5))
-    panel_b(fig, (0.080, 0.200, 0.895, 0.610), data["b"], gap_x=0.035, gap_y=0.0,
-            legend_dy=0.040, legend_fs=6.3, fs=8.0, lw=1.7, layout="row", legend_ncol=3,
-            compact_labels=True, minimal_yticks=False, legend_top=True)
-    made.append(("b_init_vs_hallucination", fig))
-
-    fig = plt.figure(figsize=(5.8, 3.0))
-    panel_b_ridge(fig, (0.200, 0.400, 0.780, 0.565), data["b"], legend_dy=0.240)
-    made.append(("b_alt2_ridgeline", fig))
+    for style, fn in (("scatter", panel_b_scatter), ("density", panel_b_density)):
+        for key in ("monomer", "binder"):
+            fig = plt.figure(figsize=(3.6, 3.2))
+            rect = ((0.15, 0.17, 0.82, 0.72) if style == "scatter"
+                    else (0.15, 0.27, 0.82, 0.62))
+            fn(fig, rect, data["b"], fs=8.0, legend_fs=6.0, which=(key,))
+            made.append((f"b_designability_vs_fold_{key}_{style}", fig))
 
     fig = plt.figure(figsize=(5.2, 3.0))
     panel_c_box(fig, (0.115, 0.115, 0.865, 0.790), data["c_raw"])
@@ -1371,9 +1608,21 @@ def main():
         build_single_panels(args.out_path, data)
 
     with pd.option_context("display.width", 220, "display.float_format", "{:.3f}".format):
-        print("\npanel b -- Boltz-2 settings")
-        print(pd.read_csv(os.path.join(args.out_path, "panel_data", "panel_b_conditions.csv"))
-              .to_string(index=False))
+        print("\npanel b -- designability vs fold recovery")
+        xlim = _b_fold_lim(data["b"])
+        for key in ("monomer", "binder"):
+            for ser in data["b"][key]:
+                d = ser["df"].dropna(subset=["designability_pct", "fold_recovery_pct"])
+                if d.empty:
+                    print(f"  {key:8s} {_b_label(ser)}")
+                    continue
+                print(f"  {key:8s} {_b_label(ser)}  fold median {d.fold_recovery_pct.median():.1f} %"
+                      f", designability median {d.designability_pct.median():.0f} %"
+                      f" (>=50 %: {100 * (d.designability_pct >= 50).mean():.0f} % of designs)")
+        print(f"  fold-recovery axis {xlim[0]:.0f}-100 %"
+              + (f"; off-panel to the left: {_b_clipped(data['b'], xlim)}"
+                 if _b_clipped(data["b"], xlim) else "; every design is on panel"))
+        print(panel_b_contrast(data["b"]))
         print("\npanel c -- fold vs placement [%], per model and weight")
         print(data["c"].groupby(["label", "distogram_weight"])
               [["fold_recovery_pct", "placement_recovery_pct", "iptm", "pass_rate"]].mean()

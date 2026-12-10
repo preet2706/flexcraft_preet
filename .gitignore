@@ -6,6 +6,7 @@ __pycache__/
 ._.DS_Store
 ._*
 _*
+!flexcraft/structure/boltz/_ligand.py
 flexcraft_params/
 params/
 dependencies/

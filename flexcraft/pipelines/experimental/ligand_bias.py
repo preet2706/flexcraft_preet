@@ -949,7 +949,10 @@ def _stage_record(name, sequence, loss_val, aux):
     so it would systematically flatter stage 1. (mosaic_scan.py re-predicts both stages from
     their hardened sequences for the same reason.)"""
     return dict(name=name, sequence=sequence, loss=float(loss_val),
-                recovery=float(aux["recovery"]))
+                recovery=float(aux["recovery"]),
+                # mean number of amino acids with p > 0.01 per position of the soft sequence
+                # (landscape.py / bind/hal/af2.py's `average_num_nonzero`); ~1 = one-hot
+                num_nonzero=float((sequence > 0.01).sum(axis=-1).mean()))
 
 
 def hallucinate(row_index: int, condition_params: dict, loss_update, key):
@@ -1191,6 +1194,7 @@ def run_attempt(row_index: int, condition_index: int, attempt_index: int, entry,
                    num_sampling_steps=opt.num_sampling_steps,
                    contact_distance=opt.contact_distance,
                    halluc_loss=stage["loss"], halluc_recovery=stage["recovery"],
+                   halluc_num_nonzero=stage["num_nonzero"],
                    binder_sequence=hard_sequence)
         aux.update(init_aux)
         aux.update(_confidence_summary(result, best_idx, chain_index, has_target))
@@ -1260,7 +1264,7 @@ RESULT_KEYS = [
     "target_kind", "target_repr", "pairs_with", "catalog_id", "heavy_atoms",
     "init_mode", "hallucination_steps", "stage2_steps", "num_aa", "num_samples", "num_recycle",
     "num_sampling_steps", "contact_distance",
-    "halluc_loss", "halluc_recovery", "binder_sequence", "init_sequence", "init_plddt",
+    "halluc_loss", "halluc_recovery", "halluc_num_nonzero", "binder_sequence", "init_sequence", "init_plddt",
     "mosaic_plddt", "mosaic_ipsae", "mosaic_binder_target_pae", "mosaic_target_binder_pae",
     "mosaic_recovery", "passed",
     # two-stage hallucination: one row per (attempt, stage), mosaic_scan.py style. The new
