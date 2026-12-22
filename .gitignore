@@ -17,3 +17,6 @@ runs/
 bash_scripts/
 slurm_logs/
 .jax_cache/
+bash_scripts/landscape_direct.sh
+
+
